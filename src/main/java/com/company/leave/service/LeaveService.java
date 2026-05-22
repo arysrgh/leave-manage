@@ -42,6 +42,7 @@ public class LeaveService {
     @Transactional
     @CacheEvict(value = "leaveBalance", key = "#currentUser.id + '_' + T(java.time.LocalDate).now().year")
     public LeaveResponse createLeaveRequest(LeaveRequestDto dto, User currentUser) {
+
         // Validation 1: start date must not be after end date
         if (dto.getStartDate().isAfter(dto.getEndDate())) {
             throw new LeaveException("Start date cannot be after end date");
@@ -49,31 +50,47 @@ public class LeaveService {
 
         int totalDays = (int) ChronoUnit.DAYS.between(dto.getStartDate(), dto.getEndDate()) + 1;
 
-        // Validation 2: check quota
-        LeaveBalance balance = getOrCreateBalance(currentUser, dto.getStartDate().getYear());
-        if (balance.getRemainingDays() < totalDays) {
+        // Validation 2: maksimal 5 hari per pengajuan
+        if (totalDays > 5) {
             throw new LeaveException(
-                "Insufficient leave quota. Requested: " + totalDays +
-                " days, Available: " + balance.getRemainingDays() + " days"
+                    "Maximum cuti hanya 5 days per pengajuan. Requested: " + totalDays + " days"
             );
         }
 
-        // Validation 3: check overlapping approved leaves
+        // Validation 3: minimal 3 hari sebelum tanggal mulai
+        LocalDate earliestStartDate = LocalDate.now().plusDays(3);
+        if (dto.getStartDate().isBefore(earliestStartDate)) {
+            throw new LeaveException(
+                    "Leave must be submitted at least 3 days before start date. " +
+                            "Earliest start date allowed: " + earliestStartDate
+            );
+        }
+
+        // Validation 4: check quota
+        LeaveBalance balance = getOrCreateBalance(currentUser, dto.getStartDate().getYear());
+        if (balance.getRemainingDays() < totalDays) {
+            throw new LeaveException(
+                    "Insufficient leave quota. Requested: " + totalDays +
+                            " days, Available: " + balance.getRemainingDays() + " days"
+            );
+        }
+
+        // Validation 5: check overlapping approved leaves
         List<LeaveRequest> overlapping = leaveRequestRepository.findOverlappingApprovedLeaves(
-            currentUser.getId(), dto.getStartDate(), dto.getEndDate()
+                currentUser.getId(), dto.getStartDate(), dto.getEndDate()
         );
         if (!overlapping.isEmpty()) {
             throw new LeaveException("Leave request overlaps with an existing approved leave");
         }
 
         LeaveRequest leaveRequest = LeaveRequest.builder()
-            .employee(currentUser)
-            .startDate(dto.getStartDate())
-            .endDate(dto.getEndDate())
-            .totalDays(totalDays)
-            .reason(dto.getReason())
-            .status(LeaveStatus.PENDING)
-            .build();
+                .employee(currentUser)
+                .startDate(dto.getStartDate())
+                .endDate(dto.getEndDate())
+                .totalDays(totalDays)
+                .reason(dto.getReason())
+                .status(LeaveStatus.PENDING)
+                .build();
 
         LeaveRequest saved = leaveRequestRepository.save(leaveRequest);
         return LeaveResponse.from(saved);
@@ -84,17 +101,17 @@ public class LeaveService {
         int year = LocalDate.now().getYear();
         LeaveBalance balance = getOrCreateBalance(currentUser, year);
         return LeaveBalanceResponse.builder()
-            .year(balance.getYear())
-            .totalQuota(balance.getTotalQuota())
-            .usedDays(balance.getUsedDays())
-            .remainingDays(balance.getRemainingDays())
-            .build();
+                .year(balance.getYear())
+                .totalQuota(balance.getTotalQuota())
+                .usedDays(balance.getUsedDays())
+                .remainingDays(balance.getRemainingDays())
+                .build();
     }
 
     public Page<LeaveResponse> getMyLeaveHistory(User currentUser, Pageable pageable) {
         return leaveRequestRepository
-            .findByEmployeeId(currentUser.getId(), pageable)
-            .map(LeaveResponse::from);
+                .findByEmployeeId(currentUser.getId(), pageable)
+                .map(LeaveResponse::from);
     }
 
     public Page<LeaveResponse> getAllLeaveRequests(LeaveStatus status, Pageable pageable) {
@@ -106,7 +123,7 @@ public class LeaveService {
 
     public LeaveResponse getLeaveById(UUID id) {
         LeaveRequest lr = leaveRequestRepository.findById(id)
-            .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
+                .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
         return LeaveResponse.from(lr);
     }
 
@@ -114,11 +131,20 @@ public class LeaveService {
     @CacheEvict(value = "leaveBalance", allEntries = true)
     public LeaveResponse approveLeave(UUID id, User manager) {
         LeaveRequest lr = leaveRequestRepository.findById(id)
-            .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
+                .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
 
-        // Validation 4: only PENDING can be processed
+        // Validation: manager tidak boleh approve leave miliknya sendiri
+        if (lr.getEmployee().getId().equals(manager.getId())) {
+            throw new LeaveException(
+                    "Manager cannot approve their own leave request"
+            );
+        }
+
+        // Validation: only PENDING can be processed
         if (lr.getStatus() != LeaveStatus.PENDING) {
-            throw new LeaveException("Only PENDING leave requests can be approved. Current status: " + lr.getStatus());
+            throw new LeaveException(
+                    "Only PENDING leave requests can be approved. Current status: " + lr.getStatus()
+            );
         }
 
         // Deduct quota
@@ -140,11 +166,13 @@ public class LeaveService {
     @Transactional
     public LeaveResponse rejectLeave(UUID id, RejectRequest request, User manager) {
         LeaveRequest lr = leaveRequestRepository.findById(id)
-            .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
+                .orElseThrow(() -> new ResourceNotFoundException("Leave request not found: " + id));
 
-        // Validation 4: only PENDING can be processed
+        // Validation: only PENDING can be processed
         if (lr.getStatus() != LeaveStatus.PENDING) {
-            throw new LeaveException("Only PENDING leave requests can be rejected. Current status: " + lr.getStatus());
+            throw new LeaveException(
+                    "Only PENDING leave requests can be rejected. Current status: " + lr.getStatus()
+            );
         }
 
         lr.setStatus(LeaveStatus.REJECTED);
@@ -157,16 +185,16 @@ public class LeaveService {
 
     private LeaveBalance getOrCreateBalance(User employee, int year) {
         return leaveBalanceRepository
-            .findByEmployeeIdAndYear(employee.getId(), year)
-            .orElseGet(() -> {
-                LeaveBalance newBalance = LeaveBalance.builder()
-                    .employee(employee)
-                    .year(year)
-                    .totalQuota(annualQuota)
-                    .usedDays(0)
-                    .remainingDays(annualQuota)
-                    .build();
-                return leaveBalanceRepository.save(newBalance);
-            });
+                .findByEmployeeIdAndYear(employee.getId(), year)
+                .orElseGet(() -> {
+                    LeaveBalance newBalance = LeaveBalance.builder()
+                            .employee(employee)
+                            .year(year)
+                            .totalQuota(annualQuota)
+                            .usedDays(0)
+                            .remainingDays(annualQuota)
+                            .build();
+                    return leaveBalanceRepository.save(newBalance);
+                });
     }
 }
